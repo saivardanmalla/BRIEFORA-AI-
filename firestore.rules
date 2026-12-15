@@ -1,0 +1,804 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global Safety Net (Default Deny)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // =========================================================================
+    // Primitive Helpers (Zero DB reads first)
+    // =========================================================================
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isBootstrapAdmin() {
+      return isVerified() && request.auth.token.email == 'mallasaivardan@gmail.com';
+    }
+
+    function userDocExists() {
+      return isSignedIn() && exists(/databases/$(database)/documents/users/$(request.auth.uid));
+    }
+
+    function userRole() {
+      return userDocExists() ? get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role : '';
+    }
+
+    function userActive() {
+      return userDocExists() && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.status == 'active';
+    }
+
+    function isAgencyAdmin() {
+      return isBootstrapAdmin() || (isVerified() && userActive() && userRole() == 'agency_admin');
+    }
+
+    function isProjectManager() {
+      return isVerified() && userActive() && userRole() == 'project_manager';
+    }
+
+    function isAgencyStaff() {
+      return isAgencyAdmin() || isProjectManager();
+    }
+
+    function isTeamMember() {
+      return isVerified() && userActive() && userRole() == 'team_member';
+    }
+
+    function isInternalWorkspaceMember() {
+      return isAgencyStaff() || isTeamMember();
+    }
+
+    function isOptionalString(data, key, maxLen) {
+      return !(key in data) || (data[key] is string && data[key].size() <= maxLen);
+    }
+
+    function isBoundedStringList(data, key, maxItems) {
+      return !(key in data) || (
+        data[key] is list &&
+        data[key].size() <= maxItems &&
+        (data[key].size() == 0 || data[key][0] is string)
+      );
+    }
+
+    function isClientMatch(data) {
+      return (isSignedIn() && 'clientUid' in data && data.clientUid == request.auth.uid)
+        || (isVerified() && 'clientEmail' in data && data.clientEmail == request.auth.token.email);
+    }
+
+    // =========================================================================
+    // Entity Validation Blueprints (Anti-Update-Gap)
+    // =========================================================================
+    function isValidOrganization(data) {
+      return data.keys().hasAll(['name', 'slug', 'requireHumanApproval', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['name', 'slug', 'primaryEmail', 'defaultCurrency', 'requireHumanApproval', 'createdAt', 'updatedAt'])
+        && data.name is string && data.name.size() >= 2 && data.name.size() <= 120
+        && data.slug is string && data.slug.size() >= 2 && data.slug.size() <= 64 && data.slug.matches('^[a-z0-9_\\-]+$')
+        && isOptionalString(data, 'primaryEmail', 180)
+        && isOptionalString(data, 'defaultCurrency', 10)
+        && data.requireHumanApproval is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidUserProfile(data) {
+      return data.keys().hasAll(['uid', 'displayName', 'role', 'status', 'organizationId', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'displayName', 'role', 'status', 'organizationId', 'title', 'avatarUrl', 'createdAt', 'updatedAt'])
+        && isValidId(data.uid)
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120
+        && data.role in ['agency_admin', 'project_manager', 'team_member', 'client']
+        && data.status in ['active', 'inactive']
+        && isValidId(data.organizationId)
+        && isOptionalString(data, 'title', 120)
+        && isOptionalString(data, 'avatarUrl', 500)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidUserPrivateContact(data) {
+      return data.keys().hasAll(['uid', 'email', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'phone', 'companyName', 'industry', 'updatedAt'])
+        && isValidId(data.uid)
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 180
+        && isOptionalString(data, 'phone', 40)
+        && isOptionalString(data, 'companyName', 140)
+        && isOptionalString(data, 'industry', 100)
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidInvitation(data) {
+      return data.keys().hasAll(['organizationId', 'email', 'role', 'status', 'invitedByUid', 'createdAt'])
+        && data.keys().hasOnly(['organizationId', 'email', 'displayName', 'role', 'title', 'status', 'invitedByUid', 'createdAt'])
+        && isValidId(data.organizationId)
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 180
+        && isOptionalString(data, 'displayName', 120)
+        && data.role in ['agency_admin', 'project_manager', 'team_member', 'client']
+        && isOptionalString(data, 'title', 120)
+        && data.status in ['pending', 'accepted', 'revoked']
+        && isValidId(data.invitedByUid)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidProjectRequest(data) {
+      return data.keys().hasAll([
+          'organizationId', 'referenceCode', 'idempotencyKey', 'clientName', 'clientEmail',
+          'companyName', 'projectTitle', 'projectCategory', 'projectDescription',
+          'urgency', 'status', 'briefVersion', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'organizationId', 'referenceCode', 'idempotencyKey', 'clientUid', 'clientName',
+          'clientEmail', 'clientPhone', 'companyName', 'industry', 'projectTitle',
+          'projectCategory', 'projectDescription', 'businessObjectives', 'problemStatement',
+          'targetAudience', 'requiredFeatures', 'optionalFeatures', 'integrations',
+          'technicalPreferences', 'existingSystems', 'constraints', 'budgetRange',
+          'preferredDeadline', 'urgency', 'additionalInfo', 'status', 'briefVersion',
+          'internalNotes', 'draftScope', 'approvedScopeVersion', 'approvedByUid',
+          'approvedByName', 'approvedAt', 'rejectionReason', 'convertedProjectId',
+          'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.organizationId)
+        && data.referenceCode is string && data.referenceCode.size() >= 6 && data.referenceCode.size() <= 32
+        && data.referenceCode.matches('^BRF-[0-9]{4}-[A-Z0-9]{4,8}$')
+        && isValidId(data.idempotencyKey)
+        && isOptionalString(data, 'clientUid', 128)
+        && data.clientName is string && data.clientName.size() >= 2 && data.clientName.size() <= 120
+        && data.clientEmail is string && data.clientEmail.size() >= 3 && data.clientEmail.size() <= 180
+        && isOptionalString(data, 'clientPhone', 40)
+        && data.companyName is string && data.companyName.size() >= 1 && data.companyName.size() <= 140
+        && isOptionalString(data, 'industry', 100)
+        && data.projectTitle is string && data.projectTitle.size() >= 3 && data.projectTitle.size() <= 160
+        && data.projectCategory in ['Website', 'Web Application', 'Mobile Application', 'SaaS', 'AI Automation', 'E-commerce', 'API Integration', 'Other']
+        && data.projectDescription is string && data.projectDescription.size() >= 10 && data.projectDescription.size() <= 6000
+        && isOptionalString(data, 'businessObjectives', 3000)
+        && isOptionalString(data, 'problemStatement', 3000)
+        && isOptionalString(data, 'targetAudience', 1500)
+        && isOptionalString(data, 'requiredFeatures', 4000)
+        && isOptionalString(data, 'optionalFeatures', 3000)
+        && isOptionalString(data, 'integrations', 2000)
+        && isOptionalString(data, 'technicalPreferences', 2000)
+        && isOptionalString(data, 'existingSystems', 2000)
+        && isOptionalString(data, 'constraints', 2000)
+        && isOptionalString(data, 'budgetRange', 80)
+        && isOptionalString(data, 'preferredDeadline', 40)
+        && data.urgency in ['Standard', 'Priority', 'Urgent', 'Flexible']
+        && data.status in ['Submitted', 'Analysing', 'Needs Clarification', 'In Review', 'Approved', 'Rejected', 'Converted']
+        && isOptionalString(data, 'additionalInfo', 3000)
+        && data.briefVersion is number && data.briefVersion >= 1 && data.briefVersion <= 1000
+        && isOptionalString(data, 'internalNotes', 5000)
+        && (!('draftScope' in data) || data.draftScope is map)
+        && (!('approvedScopeVersion' in data) || (data.approvedScopeVersion is number && data.approvedScopeVersion >= 1))
+        && isOptionalString(data, 'approvedByUid', 128)
+        && isOptionalString(data, 'approvedByName', 120)
+        && (!('approvedAt' in data) || data.approvedAt is timestamp)
+        && isOptionalString(data, 'rejectionReason', 2000)
+        && isOptionalString(data, 'convertedProjectId', 128)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidRequestTracker(data) {
+      return data.keys().hasAll(['referenceCode', 'requestId', 'projectTitle', 'projectCategory', 'status', 'updatedAt'])
+        && data.keys().hasOnly(['referenceCode', 'requestId', 'projectTitle', 'projectCategory', 'status', 'updatedAt'])
+        && data.referenceCode is string && data.referenceCode.size() >= 6 && data.referenceCode.size() <= 32
+        && data.referenceCode.matches('^BRF-[0-9]{4}-[A-Z0-9]{4,8}$')
+        && isValidId(data.requestId)
+        && data.projectTitle is string && data.projectTitle.size() >= 3 && data.projectTitle.size() <= 160
+        && data.projectCategory is string && data.projectCategory.size() >= 2 && data.projectCategory.size() <= 60
+        && data.status in ['Submitted', 'Analysing', 'Needs Clarification', 'In Review', 'Approved', 'Rejected', 'Converted']
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidBriefAiRun(data) {
+      return data.keys().hasAll(['requestId', 'provider', 'modelName', 'mode', 'executionStatus', 'briefVersion', 'createdByUid', 'createdAt'])
+        && data.keys().hasOnly(['requestId', 'provider', 'modelName', 'mode', 'executionStatus', 'briefVersion', 'output', 'errorMessage', 'createdByUid', 'createdAt'])
+        && isValidId(data.requestId)
+        && data.provider is string && data.provider.size() >= 2 && data.provider.size() <= 60
+        && data.modelName is string && data.modelName.size() >= 2 && data.modelName.size() <= 80
+        && data.mode in ['live', 'demo']
+        && data.executionStatus in ['completed', 'failed']
+        && data.briefVersion is number && data.briefVersion >= 1
+        && (!('output' in data) || data.output is map)
+        && isOptionalString(data, 'errorMessage', 1000)
+        && isValidId(data.createdByUid)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidClarification(data) {
+      return data.keys().hasAll(['requestId', 'question', 'status', 'askedByUid', 'askedByName', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['requestId', 'question', 'answer', 'status', 'askedByUid', 'askedByName', 'answeredByUid', 'createdAt', 'updatedAt'])
+        && isValidId(data.requestId)
+        && data.question is string && data.question.size() >= 3 && data.question.size() <= 1500
+        && isOptionalString(data, 'answer', 3000)
+        && data.status in ['open', 'answered']
+        && isValidId(data.askedByUid)
+        && data.askedByName is string && data.askedByName.size() >= 1 && data.askedByName.size() <= 120
+        && isOptionalString(data, 'answeredByUid', 128)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidProject(data) {
+      return data.keys().hasAll([
+          'organizationId', 'requestId', 'name', 'clientName', 'managerUid',
+          'managerName', 'memberUids', 'status', 'health', 'progressPercent', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'organizationId', 'requestId', 'referenceCode', 'name', 'description', 'category',
+          'clientUid', 'clientEmail', 'clientName', 'clientCompany', 'managerUid', 'managerName', 'memberUids',
+          'approvedScopeSummary', 'approvedRequirements', 'approvedScopeVersion',
+          'status', 'health', 'startDate', 'targetDate', 'progressPercent', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.organizationId)
+        && isValidId(data.requestId)
+        && isOptionalString(data, 'referenceCode', 32)
+        && data.name is string && data.name.size() >= 3 && data.name.size() <= 160
+        && isOptionalString(data, 'description', 4000)
+        && isOptionalString(data, 'category', 60)
+        && isOptionalString(data, 'clientUid', 128)
+        && isOptionalString(data, 'clientEmail', 180)
+        && data.clientName is string && data.clientName.size() >= 1 && data.clientName.size() <= 120
+        && isOptionalString(data, 'clientCompany', 140)
+        && isValidId(data.managerUid)
+        && data.managerName is string && data.managerName.size() >= 1 && data.managerName.size() <= 120
+        && data.memberUids is list && data.memberUids.size() <= 25
+        && (data.memberUids.size() == 0 || data.memberUids[0] is string)
+        && isOptionalString(data, 'approvedScopeSummary', 4000)
+        && (!('approvedRequirements' in data) || (data.approvedRequirements is list && data.approvedRequirements.size() <= 60))
+        && (!('approvedScopeVersion' in data) || data.approvedScopeVersion is number)
+        && data.status in ['Planned', 'In Progress', 'On Hold', 'Completed', 'Archived']
+        && data.health in ['On Track', 'At Risk', 'Delayed']
+        && isOptionalString(data, 'startDate', 40)
+        && isOptionalString(data, 'targetDate', 40)
+        && data.progressPercent is number && data.progressPercent >= 0 && data.progressPercent <= 100
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidMilestone(data) {
+      return data.keys().hasAll(['projectId', 'title', 'status', 'progressPercent', 'clientVisible', 'orderIndex', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['projectId', 'title', 'description', 'targetDate', 'status', 'progressPercent', 'clientVisible', 'orderIndex', 'createdAt', 'updatedAt'])
+        && isValidId(data.projectId)
+        && data.title is string && data.title.size() >= 2 && data.title.size() <= 160
+        && isOptionalString(data, 'description', 2000)
+        && isOptionalString(data, 'targetDate', 40)
+        && data.status in ['Planned', 'In Progress', 'Completed']
+        && data.progressPercent is number && data.progressPercent >= 0 && data.progressPercent <= 100
+        && data.clientVisible is bool
+        && data.orderIndex is number && data.orderIndex >= 0 && data.orderIndex <= 500
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidTask(data) {
+      return data.keys().hasAll(['projectId', 'title', 'priority', 'status', 'isBlocked', 'clientVisible', 'orderIndex', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'projectId', 'milestoneId', 'title', 'description', 'assigneeUid', 'assigneeName',
+          'priority', 'status', 'dueDate', 'acceptanceCriteria', 'isBlocked', 'blockerNote',
+          'clientVisible', 'orderIndex', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.projectId)
+        && isOptionalString(data, 'milestoneId', 128)
+        && data.title is string && data.title.size() >= 2 && data.title.size() <= 180
+        && isOptionalString(data, 'description', 3000)
+        && isOptionalString(data, 'assigneeUid', 128)
+        && isOptionalString(data, 'assigneeName', 120)
+        && data.priority in ['Low', 'Medium', 'High', 'Urgent']
+        && data.status in ['Backlog', 'To Do', 'In Progress', 'In Review', 'Done']
+        && isOptionalString(data, 'dueDate', 40)
+        && isBoundedStringList(data, 'acceptanceCriteria', 15)
+        && data.isBlocked is bool
+        && isOptionalString(data, 'blockerNote', 1000)
+        && data.clientVisible is bool
+        && data.orderIndex is number && data.orderIndex >= 0 && data.orderIndex <= 1000
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidComment(data) {
+      return data.keys().hasAll(['projectId', 'authorUid', 'authorName', 'authorRole', 'body', 'visibility', 'createdAt'])
+        && data.keys().hasOnly(['projectId', 'taskId', 'authorUid', 'authorName', 'authorRole', 'body', 'visibility', 'createdAt'])
+        && isValidId(data.projectId)
+        && isOptionalString(data, 'taskId', 128)
+        && isValidId(data.authorUid)
+        && data.authorName is string && data.authorName.size() >= 1 && data.authorName.size() <= 120
+        && data.authorRole in ['agency_admin', 'project_manager', 'team_member', 'client']
+        && data.body is string && data.body.size() >= 1 && data.body.size() <= 3000
+        && data.visibility in ['internal', 'client']
+        && data.createdAt is timestamp;
+    }
+
+    function isValidProjectUpdate(data) {
+      return data.keys().hasAll(['projectId', 'title', 'summary', 'progressPercent', 'publishedByUid', 'publishedByName', 'createdAt'])
+        && data.keys().hasOnly(['projectId', 'title', 'summary', 'progressPercent', 'publishedByUid', 'publishedByName', 'createdAt'])
+        && isValidId(data.projectId)
+        && data.title is string && data.title.size() >= 2 && data.title.size() <= 160
+        && data.summary is string && data.summary.size() >= 5 && data.summary.size() <= 4000
+        && data.progressPercent is number && data.progressPercent >= 0 && data.progressPercent <= 100
+        && isValidId(data.publishedByUid)
+        && data.publishedByName is string && data.publishedByName.size() >= 1 && data.publishedByName.size() <= 120
+        && data.createdAt is timestamp;
+    }
+
+    function isValidFileRecord(data) {
+      return data.keys().hasAll(['organizationId', 'fileName', 'mimeType', 'sizeBytes', 'category', 'storageKey', 'uploadedByName', 'clientVisible', 'createdAt'])
+        && data.keys().hasOnly([
+          'organizationId', 'requestId', 'projectId', 'taskId', 'clientUid',
+          'fileName', 'mimeType', 'sizeBytes', 'category', 'storageKey',
+          'uploadedByUid', 'uploadedByName', 'clientVisible', 'createdAt'
+        ])
+        && isValidId(data.organizationId)
+        && isOptionalString(data, 'requestId', 128)
+        && isOptionalString(data, 'projectId', 128)
+        && isOptionalString(data, 'taskId', 128)
+        && isOptionalString(data, 'clientUid', 128)
+        && data.fileName is string && data.fileName.size() >= 1 && data.fileName.size() <= 220
+        && data.mimeType is string && data.mimeType.size() >= 3 && data.mimeType.size() <= 120
+        && data.sizeBytes is number && data.sizeBytes > 0 && data.sizeBytes <= 10485760
+        && data.category in ['requirement', 'reference', 'design', 'task_attachment', 'evidence', 'deliverable']
+        && data.storageKey is string && data.storageKey.size() >= 4 && data.storageKey.size() <= 260
+        && isOptionalString(data, 'uploadedByUid', 128)
+        && data.uploadedByName is string && data.uploadedByName.size() >= 1 && data.uploadedByName.size() <= 120
+        && data.clientVisible is bool
+        && data.createdAt is timestamp;
+    }
+
+    function isValidNotification(data) {
+      return data.keys().hasAll(['recipientUid', 'type', 'title', 'message', 'read', 'createdAt'])
+        && data.keys().hasOnly(['recipientUid', 'type', 'title', 'message', 'linkPath', 'read', 'createdAt'])
+        && isValidId(data.recipientUid)
+        && data.type in ['request_submitted', 'clarification_asked', 'clarification_answered', 'scope_approved', 'project_created', 'task_assigned', 'milestone_completed', 'progress_published']
+        && data.title is string && data.title.size() >= 2 && data.title.size() <= 160
+        && data.message is string && data.message.size() >= 2 && data.message.size() <= 600
+        && isOptionalString(data, 'linkPath', 200)
+        && data.read is bool
+        && data.createdAt is timestamp;
+    }
+
+    function isValidActivityEvent(data) {
+      return data.keys().hasAll(['organizationId', 'actorName', 'actorRole', 'eventType', 'entityType', 'entityId', 'summary', 'createdAt'])
+        && data.keys().hasOnly(['organizationId', 'actorUid', 'actorName', 'actorRole', 'eventType', 'entityType', 'entityId', 'summary', 'createdAt'])
+        && isValidId(data.organizationId)
+        && isOptionalString(data, 'actorUid', 128)
+        && data.actorName is string && data.actorName.size() >= 1 && data.actorName.size() <= 120
+        && data.actorRole is string && data.actorRole.size() >= 2 && data.actorRole.size() <= 40
+        && data.eventType is string && data.eventType.size() >= 2 && data.eventType.size() <= 80
+        && data.entityType is string && data.entityType.size() >= 2 && data.entityType.size() <= 60
+        && data.entityId is string && data.entityId.size() >= 1 && data.entityId.size() <= 128
+        && data.summary is string && data.summary.size() >= 2 && data.summary.size() <= 500
+        && data.createdAt is timestamp;
+    }
+
+    // =========================================================================
+    // Collection Rules
+    // =========================================================================
+
+    match /organizations/{orgId} {
+      allow get: if isValidId(orgId) && isSignedIn();
+      allow list: if isAgencyAdmin();
+      allow create: if isValidId(orgId) && isAgencyAdmin() && isValidOrganization(incoming()) && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+      allow update: if isValidId(orgId) && isAgencyAdmin() && isValidOrganization(incoming()) && incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time;
+      allow delete: if false;
+    }
+
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isInternalWorkspaceMember());
+      allow list: if isInternalWorkspaceMember();
+      allow create: if isValidId(userId) && isVerified() && isValidUserProfile(incoming())
+        && incoming().uid == userId
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (
+          isAgencyAdmin() ||
+          (isOwner(userId) && incoming().role == 'client' && incoming().status == 'active') ||
+          (isOwner(userId) && isBootstrapAdmin() && incoming().role == 'agency_admin' && incoming().status == 'active')
+        );
+      allow update: if isValidId(userId) && isVerified() && isValidUserProfile(incoming())
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAgencyAdmin() ||
+          (isOwner(userId) && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'title', 'avatarUrl', 'updatedAt']))
+        );
+      allow delete: if false;
+
+      match /private/{docId} {
+        allow get: if isValidId(userId) && isValidId(docId) && (isOwner(userId) || isAgencyAdmin());
+        allow list: if isOwner(userId) || isAgencyAdmin();
+        allow create: if isValidId(userId) && isValidId(docId) && isVerified() && isValidUserPrivateContact(incoming())
+          && incoming().uid == userId && incoming().updatedAt == request.time
+          && (isOwner(userId) || isAgencyAdmin());
+        allow update: if isValidId(userId) && isValidId(docId) && isVerified() && isValidUserPrivateContact(incoming())
+          && incoming().uid == existing().uid && incoming().updatedAt == request.time
+          && (isOwner(userId) || isAgencyAdmin());
+        allow delete: if false;
+      }
+    }
+
+    match /invitations/{inviteId} {
+      allow get: if isValidId(inviteId) && isAgencyAdmin();
+      allow list: if isAgencyAdmin() || (isVerified() && resource.data.email == request.auth.token.email && resource.data.status == 'pending');
+      allow create: if isValidId(inviteId) && isAgencyAdmin() && isValidInvitation(incoming())
+        && incoming().invitedByUid == request.auth.uid && incoming().createdAt == request.time;
+      allow update: if isValidId(inviteId) && isAgencyAdmin() && isValidInvitation(incoming())
+        && incoming().createdAt == existing().createdAt
+        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'role', 'title']);
+      allow delete: if isValidId(inviteId) && isAgencyAdmin();
+    }
+
+    match /request_trackers/{referenceCode} {
+      // Visitors can ONLY look up a single tracker by exact reference code (no enumeration)
+      allow get: if isValidId(referenceCode);
+      allow list: if false;
+      allow create: if isValidId(referenceCode)
+        && isValidRequestTracker(incoming())
+        && incoming().referenceCode == referenceCode
+        && incoming().status == 'Submitted'
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(referenceCode)
+        && isAgencyStaff()
+        && isValidRequestTracker(incoming())
+        && incoming().referenceCode == existing().referenceCode
+        && incoming().requestId == existing().requestId
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'projectTitle', 'updatedAt']);
+      allow delete: if isValidId(referenceCode) && isAgencyAdmin();
+    }
+
+    match /project_requests/{requestId} {
+      allow get: if isValidId(requestId) && (
+        isAgencyStaff() ||
+        isClientMatch(existing())
+      );
+      allow list: if isAgencyStaff()
+        || (isSignedIn() && resource.data.clientUid == request.auth.uid)
+        || (isVerified() && resource.data.clientEmail == request.auth.token.email);
+      allow create: if isValidId(requestId)
+        && isValidProjectRequest(incoming())
+        && incoming().status == 'Submitted'
+        && incoming().briefVersion == 1
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (!('approvedScopeVersion' in incoming()) && !('approvedByUid' in incoming()) && !('convertedProjectId' in incoming()))
+        && (!('clientUid' in incoming()) || incoming().clientUid == '' || (isSignedIn() && incoming().clientUid == request.auth.uid))
+        && existsAfter(/databases/$(database)/documents/request_trackers/$(incoming().referenceCode));
+      allow update: if isValidId(requestId)
+        && isVerified()
+        && isValidProjectRequest(incoming())
+        && incoming().organizationId == existing().organizationId
+        && incoming().referenceCode == existing().referenceCode
+        && incoming().idempotencyKey == existing().idempotencyKey
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAgencyAdmin() ||
+          (
+            isProjectManager() &&
+            existing().status != 'Converted' &&
+            (
+              // Action: AI Analysis / Draft Scope Editing
+              incoming().diff(existing()).affectedKeys().hasOnly(['status', 'draftScope', 'internalNotes', 'briefVersion', 'updatedAt']) ||
+              // Action: Scope Approval
+              (incoming().status == 'Approved' && incoming().approvedByUid == request.auth.uid && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'draftScope', 'approvedScopeVersion', 'approvedByUid', 'approvedByName', 'approvedAt', 'internalNotes', 'updatedAt'])) ||
+              // Action: Scope Rejection
+              (incoming().status == 'Rejected' && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'rejectionReason', 'internalNotes', 'updatedAt'])) ||
+              // Action: Convert Approved Request to Project
+              (existing().status == 'Approved' && incoming().status == 'Converted' && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'convertedProjectId', 'updatedAt']))
+            )
+          ) ||
+          (
+            // Client action: add context while clarification is requested
+            isClientMatch(existing()) &&
+            existing().status == 'Needs Clarification' &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['additionalInfo', 'status', 'updatedAt']) &&
+            incoming().status == 'In Review'
+          )
+        );
+      allow delete: if isValidId(requestId) && isAgencyAdmin();
+
+      match /ai_runs/{runId} {
+        allow get: if isValidId(requestId) && isValidId(runId) && isAgencyStaff();
+        allow list: if isValidId(requestId) && isAgencyStaff();
+        allow create: if isValidId(requestId) && isValidId(runId)
+          && isAgencyStaff()
+          && isValidBriefAiRun(incoming())
+          && incoming().requestId == requestId
+          && incoming().createdByUid == request.auth.uid
+          && incoming().createdAt == request.time
+          && exists(/databases/$(database)/documents/project_requests/$(requestId));
+        allow update, delete: if false;
+      }
+
+      match /clarifications/{clarificationId} {
+        function parentReq() {
+          return get(/databases/$(database)/documents/project_requests/$(requestId)).data;
+        }
+        allow get: if isValidId(requestId) && isValidId(clarificationId) && (
+          isAgencyStaff() ||
+          isClientMatch(parentReq())
+        );
+        allow list: if isValidId(requestId) && (
+          isAgencyStaff() ||
+          isClientMatch(parentReq())
+        );
+        allow create: if isValidId(requestId) && isValidId(clarificationId)
+          && isAgencyStaff()
+          && isValidClarification(incoming())
+          && incoming().requestId == requestId
+          && incoming().askedByUid == request.auth.uid
+          && incoming().status == 'open'
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/project_requests/$(requestId));
+        allow update: if isValidId(requestId) && isValidId(clarificationId)
+          && isVerified()
+          && isValidClarification(incoming())
+          && incoming().requestId == existing().requestId
+          && incoming().askedByUid == existing().askedByUid
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            isAgencyStaff() ||
+            (
+              isClientMatch(parentReq()) &&
+              incoming().status == 'answered' &&
+              incoming().answeredByUid == request.auth.uid &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['answer', 'status', 'answeredByUid', 'updatedAt'])
+            )
+          );
+        allow delete: if isValidId(requestId) && isValidId(clarificationId) && isAgencyAdmin();
+      }
+    }
+
+    match /projects/{projectId} {
+      function isProjectTeamMember(projData) {
+        return isTeamMember() && request.auth.uid in projData.memberUids;
+      }
+
+      allow get: if isValidId(projectId) && (
+        isAgencyStaff() ||
+        isProjectTeamMember(existing()) ||
+        isClientMatch(existing())
+      );
+      allow list: if isAgencyStaff()
+        || (isTeamMember() && request.auth.uid in resource.data.memberUids)
+        || (isSignedIn() && resource.data.clientUid == request.auth.uid)
+        || (isVerified() && resource.data.clientEmail == request.auth.token.email);
+      allow create: if isValidId(projectId)
+        && isAgencyStaff()
+        && isValidProject(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && exists(/databases/$(database)/documents/project_requests/$(incoming().requestId));
+      allow update: if isValidId(projectId)
+        && isVerified()
+        && isValidProject(incoming())
+        && incoming().organizationId == existing().organizationId
+        && incoming().requestId == existing().requestId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAgencyAdmin() ||
+          (
+            isProjectManager() &&
+            existing().status != 'Archived' &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'name', 'description', 'memberUids', 'status', 'health',
+              'startDate', 'targetDate', 'progressPercent', 'approvedScopeSummary',
+              'approvedRequirements', 'updatedAt'
+            ])
+          ) ||
+          (
+            isProjectTeamMember(existing()) &&
+            existing().status != 'Archived' &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['progressPercent', 'updatedAt'])
+          )
+        );
+      allow delete: if isValidId(projectId) && isAgencyAdmin();
+
+      match /milestones/{milestoneId} {
+        function parentProj() {
+          return get(/databases/$(database)/documents/projects/$(projectId)).data;
+        }
+        allow get: if isValidId(projectId) && isValidId(milestoneId) && (
+          isAgencyStaff() ||
+          (isTeamMember() && request.auth.uid in parentProj().memberUids) ||
+          (isClientMatch(parentProj()) && existing().clientVisible == true)
+        );
+        allow list: if isValidId(projectId) && (
+          isAgencyStaff() ||
+          (isTeamMember() && request.auth.uid in parentProj().memberUids) ||
+          (isClientMatch(parentProj()) && resource.data.clientVisible == true)
+        );
+        allow create: if isValidId(projectId) && isValidId(milestoneId)
+          && isAgencyStaff()
+          && isValidMilestone(incoming())
+          && incoming().projectId == projectId
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/projects/$(projectId));
+        allow update: if isValidId(projectId) && isValidId(milestoneId)
+          && isAgencyStaff()
+          && isValidMilestone(incoming())
+          && incoming().projectId == existing().projectId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'title', 'description', 'targetDate', 'status', 'progressPercent', 'clientVisible', 'orderIndex', 'updatedAt'
+          ]);
+        allow delete: if isValidId(projectId) && isValidId(milestoneId) && isAgencyStaff();
+      }
+
+      match /tasks/{taskId} {
+        function parentProj() {
+          return get(/databases/$(database)/documents/projects/$(projectId)).data;
+        }
+        allow get: if isValidId(projectId) && isValidId(taskId) && (
+          isAgencyStaff() ||
+          (isTeamMember() && request.auth.uid in parentProj().memberUids) ||
+          (isClientMatch(parentProj()) && existing().clientVisible == true)
+        );
+        allow list: if isValidId(projectId) && (
+          isAgencyStaff() ||
+          (isTeamMember() && request.auth.uid in parentProj().memberUids) ||
+          (isClientMatch(parentProj()) && resource.data.clientVisible == true)
+        );
+        allow create: if isValidId(projectId) && isValidId(taskId)
+          && isAgencyStaff()
+          && isValidTask(incoming())
+          && incoming().projectId == projectId
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/projects/$(projectId));
+        allow update: if isValidId(projectId) && isValidId(taskId)
+          && isVerified()
+          && isValidTask(incoming())
+          && incoming().projectId == existing().projectId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            isAgencyAdmin() ||
+            (
+              isProjectManager() &&
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'milestoneId', 'title', 'description', 'assigneeUid', 'assigneeName',
+                'priority', 'status', 'dueDate', 'acceptanceCriteria',
+                'isBlocked', 'blockerNote', 'clientVisible', 'orderIndex', 'updatedAt'
+              ])
+            ) ||
+            (
+              // Tier 2 (Team Member): execution status & blockers only
+              isTeamMember() &&
+              request.auth.uid in parentProj().memberUids &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['status', 'isBlocked', 'blockerNote', 'orderIndex', 'updatedAt'])
+            )
+          );
+        allow delete: if isValidId(projectId) && isValidId(taskId) && isAgencyStaff();
+      }
+
+      match /comments/{commentId} {
+        function parentProj() {
+          return get(/databases/$(database)/documents/projects/$(projectId)).data;
+        }
+        allow get: if isValidId(projectId) && isValidId(commentId) && (
+          isAgencyStaff() ||
+          (isTeamMember() && request.auth.uid in parentProj().memberUids) ||
+          (isClientMatch(parentProj()) && existing().visibility == 'client')
+        );
+        allow list: if isValidId(projectId) && (
+          isAgencyStaff() ||
+          (isTeamMember() && request.auth.uid in parentProj().memberUids) ||
+          (isClientMatch(parentProj()) && resource.data.visibility == 'client')
+        );
+        allow create: if isValidId(projectId) && isValidId(commentId)
+          && isVerified()
+          && isValidComment(incoming())
+          && incoming().projectId == projectId
+          && incoming().authorUid == request.auth.uid
+          && incoming().createdAt == request.time
+          && (
+            isAgencyStaff() ||
+            (isTeamMember() && request.auth.uid in parentProj().memberUids) ||
+            (isClientMatch(parentProj()) && incoming().visibility == 'client' && incoming().authorRole == 'client')
+          );
+        allow update: if false;
+        allow delete: if isValidId(projectId) && isValidId(commentId) && isAgencyAdmin();
+      }
+
+      match /updates/{updateId} {
+        function parentProj() {
+          return get(/databases/$(database)/documents/projects/$(projectId)).data;
+        }
+        allow get: if isValidId(projectId) && isValidId(updateId) && (
+          isAgencyStaff() ||
+          (isTeamMember() && request.auth.uid in parentProj().memberUids) ||
+          isClientMatch(parentProj())
+        );
+        allow list: if isValidId(projectId) && (
+          isAgencyStaff() ||
+          (isTeamMember() && request.auth.uid in parentProj().memberUids) ||
+          isClientMatch(parentProj())
+        );
+        allow create: if isValidId(projectId) && isValidId(updateId)
+          && isAgencyStaff()
+          && isValidProjectUpdate(incoming())
+          && incoming().projectId == projectId
+          && incoming().publishedByUid == request.auth.uid
+          && incoming().createdAt == request.time
+          && exists(/databases/$(database)/documents/projects/$(projectId));
+        allow update, delete: if isValidId(projectId) && isValidId(updateId) && isAgencyAdmin();
+      }
+    }
+
+    match /files/{fileId} {
+      allow get: if isValidId(fileId) && (
+        isAgencyStaff() ||
+        isTeamMember() ||
+        (isSignedIn() && existing().clientUid == request.auth.uid && existing().clientVisible == true) ||
+        (isSignedIn() && existing().uploadedByUid == request.auth.uid)
+      );
+      allow list: if isAgencyStaff()
+        || isTeamMember()
+        || (isSignedIn() && resource.data.clientUid == request.auth.uid && resource.data.clientVisible == true)
+        || (isSignedIn() && resource.data.uploadedByUid == request.auth.uid);
+      allow create: if isValidId(fileId)
+        && isValidFileRecord(incoming())
+        && incoming().createdAt == request.time
+        && (
+          isInternalWorkspaceMember() ||
+          (isSignedIn() && incoming().uploadedByUid == request.auth.uid && incoming().clientUid == request.auth.uid) ||
+          (incoming().category == 'requirement' && incoming().clientVisible == true)
+        );
+      allow update: if isValidId(fileId)
+        && isAgencyStaff()
+        && isValidFileRecord(incoming())
+        && incoming().storageKey == existing().storageKey
+        && incoming().createdAt == existing().createdAt
+        && incoming().diff(existing()).affectedKeys().hasOnly(['clientVisible', 'category']);
+      allow delete: if isValidId(fileId) && isAgencyAdmin();
+    }
+
+    match /notifications/{notificationId} {
+      allow get: if isValidId(notificationId) && isSignedIn() && existing().recipientUid == request.auth.uid;
+      allow list: if isSignedIn() && resource.data.recipientUid == request.auth.uid;
+      allow create: if isValidId(notificationId) && isVerified() && isValidNotification(incoming())
+        && incoming().read == false && incoming().createdAt == request.time;
+      allow update: if isValidId(notificationId) && isSignedIn() && existing().recipientUid == request.auth.uid
+        && isValidNotification(incoming())
+        && incoming().recipientUid == existing().recipientUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().diff(existing()).affectedKeys().hasOnly(['read']);
+      allow delete: if isValidId(notificationId) && isSignedIn() && existing().recipientUid == request.auth.uid;
+    }
+
+    match /activity_logs/{logId} {
+      allow get: if isValidId(logId) && isAgencyStaff();
+      allow list: if isAgencyStaff();
+      allow create: if isValidId(logId) && isValidActivityEvent(incoming()) && incoming().createdAt == request.time
+        && (isVerified() || incoming().eventType == 'request_submitted');
+      allow update, delete: if false;
+    }
+  }
+}

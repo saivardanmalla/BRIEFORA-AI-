@@ -1,0 +1,6 @@
+{
+  "name": "BRIEFORA AI — Intelligent Client Brief-to-Delivery Workspace",
+  "description": "AI-powered agency management platform that converts unstructured client project requirements into structured scopes, development plans, milestones, Kanban tasks, and a secure client delivery portal.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
