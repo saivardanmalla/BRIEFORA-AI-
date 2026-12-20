@@ -14,7 +14,7 @@ import { AiBriefAnalysisSchema, type AiBriefAnalysis } from './src/types/domain.
 
 dotenv.config();
 
-const PORT = 3000;
+const PORT = Number(process.env.PORT) || 3000;
 const PRIVATE_UPLOADS_DIR = path.resolve(process.cwd(), 'private_uploads');
 if (!fs.existsSync(PRIVATE_UPLOADS_DIR)) {
   fs.mkdirSync(PRIVATE_UPLOADS_DIR, { recursive: true });

@@ -34,7 +34,12 @@ export function FeedbackProvider({ children }: { children: React.ReactNode }) {
 
   const toast = useCallback((title: string, variant: ToastVariant = 'info', description?: string) => {
     const id = `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-    setToasts((prev) => [...prev.slice(-3), { id, title, description, variant }]);
+    setToasts((prev) => {
+      if (prev.some((t) => t.title === title && t.description === description && t.variant === variant)) {
+        return prev;
+      }
+      return [...prev.slice(-3), { id, title, description, variant }];
+    });
     window.setTimeout(() => {
       setToasts((prev) => prev.filter((t) => t.id !== id));
     }, 4500);
